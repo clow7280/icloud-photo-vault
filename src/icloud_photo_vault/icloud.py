@@ -4,10 +4,13 @@ import json
 import logging
 import threading
 import urllib.parse
+import uuid
 from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree
+from zoneinfo import ZoneInfo
 
 from icloudpd.xmp_sidecar import build_metadata, generate_xml
 from pyicloud_ipd.asset_version import ITEM_TYPE_EXTENSIONS
@@ -23,13 +26,27 @@ from pyicloud_ipd.services.photos import PhotoAsset, PhotoLibrary
 from pyicloud_ipd.version_size import AssetVersionSize, LivePhotoVersionSize
 from requests import RequestException, Timeout
 
-from .source import LibraryCount, LoginRequired, PhotoSource, RemoteAsset, RemoteVersion, SourceError
+from .source import (
+    LibraryCount,
+    LoginRequired,
+    PhotoSource,
+    RemoteAsset,
+    RemoteVersion,
+    SourceError,
+    Uploaded,
+    UploadRejected,
+)
 
 log = logging.getLogger(__name__)
 
 CHUNK_SIZE = 1 << 20
 # 这些 HTTP 状态表示服务器暂时忙，稍后重试可能成功
 RETRY_STATUS = {429, 500, 502, 503, 504}
+# 上传时的这些 HTTP 状态和文件本身无关：登录失效、没有权限或请求超时
+UPLOAD_SESSION_STATUS = {401, 403, 408, 421, 450}
+# putAsset 用 409 表示 iCloud 中已有相同的照片
+UPLOAD_READ_TIMEOUT = 300
+DUPLICATE_STATUS = 409
 
 
 def download_error(e: Exception) -> SourceError:
@@ -48,6 +65,21 @@ def download_error(e: Exception) -> SourceError:
     if isinstance(e, PyiCloudAPIResponseException) and e.code and e.code.isdigit():
         return SourceError(f"iCloud 返回 HTTP {e.code}", retryable=int(e.code) in RETRY_STATUS)
     return SourceError(f"iCloud 返回错误：{e}")
+
+
+def upload_error(step: str, e: Exception | None = None, status: int | None = None) -> SourceError:
+    """把上传时的错误转成 SourceError。和文件本身有关的 4xx 是拒收，重传也不会成功。"""
+    if isinstance(e, PyiCloudConnectionErrorException | PyiCloudServiceUnavailableException | RequestException):
+        return SourceError(f"{step}失败：网络中断或 iCloud 暂时不可用", retryable=True)
+    if isinstance(e, PyiCloudAPIResponseException) and e.code and e.code.isdigit():
+        status = int(e.code)
+    if status is None:
+        return SourceError(f"{step}失败：{e}")
+    if 400 <= status < 500 and status not in UPLOAD_SESSION_STATUS | RETRY_STATUS:
+        return UploadRejected(f"{step}被 iCloud 拒收：HTTP {status}")
+    if status in UPLOAD_SESSION_STATUS:
+        return SourceError(f"{step}失败：HTTP {status}，可能需要重新登录")
+    return SourceError(f"{step}失败：HTTP {status}", retryable=status in RETRY_STATUS)
 
 
 def _ext(file_type: str, fallback_name: str) -> str:
@@ -216,6 +248,81 @@ class ICloudSource:
         error = records[0].get("serverErrorCode")
         if error:
             raise SourceError(f"删除 {record_name} 失败：{error} {records[0].get('reason', '')}".strip())
+
+
+    # ---- 上传 ----
+    # pyicloud_ipd 没有上传功能。下面参照 pyicloud（MIT 许可证）的 photos/upload.py 移植
+    # Apple 在 2026-08 启用的三步上传：申请上传地址、发送文件内容、登记为照片
+
+    def _upload_post(self, url: str, step: str, **kwargs) -> Any:
+        try:
+            response = self.library.session.post(url, **kwargs)
+        except (PyiCloudException, RequestException) as e:
+            raise upload_error(step, e) from e
+        # 返回 JSON 的错误响应，pyicloud_ipd 不一定会抛异常
+        if not response.ok:
+            raise upload_error(step, status=response.status_code)
+        try:
+            return response.json()
+        except ValueError as e:
+            raise SourceError(f"{step}失败：iCloud 返回的不是 JSON") from e
+
+    def upload(self, path: Path, timezone: ZoneInfo) -> Uploaded:
+        try:
+            base = self.service._get_webservice_url("photosupload")
+        except PyiCloudException as e:
+            raise SourceError("这个账号的 iCloud 没有提供照片上传接口") from e
+        params = urllib.parse.urlencode(self.library.params)
+        zone = self.library.zone_id["zoneName"]
+        client_id = str(uuid.uuid4())
+        st = path.stat()
+
+        data = self._upload_post(
+            f"{base}/photosupload/createUploadUrl?{params}", "申请上传地址",
+            json={"zoneName": zone, "assets": {client_id: st.st_size}},
+        )
+        target = (data.get("uploadUrls") or {}).get(client_id) if isinstance(data, dict) else None
+        # 上传地址里带着访问令牌，不是 HTTPS 时不发送
+        if not target or urllib.parse.urlparse(target).scheme != "https":
+            raise SourceError("申请上传地址失败：iCloud 没有返回可用的地址")
+
+        # 大视频发送完以后 iCloud 要一段时间才响应，读取超时比默认的 30 秒放宽
+        with path.open("rb") as fh:
+            data = self._upload_post(target, "发送文件", data=fh, timeout=(30, UPLOAD_READ_TIMEOUT))
+        receipt = data.get("singleFile") if isinstance(data, dict) else None
+        if not isinstance(receipt, dict):
+            raise SourceError("发送文件失败：iCloud 没有返回上传凭据")
+
+        # timeZoneOffset 沿用网页版 JavaScript 的约定：UTC 减去本地时间的分钟数
+        offset = datetime.fromtimestamp(st.st_mtime, timezone).utcoffset()
+        minutes = -int(offset.total_seconds() // 60) if offset else 0
+        results = self._upload_post(
+            f"{base}/photosupload/putAsset?{params}", "登记照片",
+            json={
+                "zoneName": zone,
+                "files": [{
+                    "fileName": path.name,
+                    "lastModDate": int(st.st_mtime * 1000),
+                    "timeZoneOffset": minutes,
+                    "singleFileUploadRequest": receipt,
+                }],
+                "localTimeZoneId": timezone.key,
+                "importGroup": client_id,
+            },
+        )
+        if not isinstance(results, list) or len(results) != 1 or not isinstance(results[0], dict):
+            raise SourceError("登记照片失败：iCloud 返回的结果无法识别")
+        result = results[0]
+        status_block = result.get("response") or {}
+        status = status_block.get("status")
+        if status == DUPLICATE_STATUS:
+            return Uploaded(result.get("cplAsset"), duplicate=True)
+        if isinstance(status, int) and status >= 400:
+            reason = status_block.get("errorMessage") or f"HTTP {status}"
+            if status_block.get("isRetryable"):
+                raise SourceError(f"登记照片失败：{reason}", retryable=True)
+            raise UploadRejected(f"登记照片被 iCloud 拒收：{reason}")
+        return Uploaded(result.get("cplAsset"), duplicate=False)
 
 
 class ICloudBackend:

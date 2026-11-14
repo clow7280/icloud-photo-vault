@@ -24,6 +24,7 @@ from ..deletion import auto_delete_plan, cutoff_month, manual_delete_preview, ye
 from ..jobs import Jobs, Scheduler, Submission, Task
 from ..source import Backend, FakeBackend, SourceError
 from ..stats import StatsCache, totals, year_stats
+from ..upload import candidate_dirs, plan_upload
 
 TEMPLATES = Jinja2Templates(directory=Path(__file__).parent / "templates")
 STATIC_DIR = Path(__file__).parent / "static"
@@ -428,8 +429,7 @@ def create_app(cfg: Config, backend: Backend | None = None, start_scheduler: boo
         record(request, "取消添加", account["name"])
         return back("/", msg=f"已取消添加 {account['name']}")
 
-    @router.get("/accounts/{account_id}", response_class=HTMLResponse)
-    def account_page(request: Request, account_id: int):
+    def render_account(request: Request, account_id: int, **extra) -> HTMLResponse:
         with db.connect() as conn:
             account = get_account(conn, account_id)
         months = stats.get(account_id, cutoff_iso(datetime.now(UTC)))
@@ -442,6 +442,57 @@ def create_app(cfg: Config, backend: Backend | None = None, start_scheduler: boo
             total=totals(months),
             library=library_progress([account], [totals(months)]),
             awaiting_code=request.query_params.get("code") == "1",
+            upload_dirs=candidate_dirs(cfg.upload_root, cfg.backup_root) if account["auth_state"] == "ok" else [],
+            **extra,
+        )
+
+    @router.get("/accounts/{account_id}", response_class=HTMLResponse)
+    def account_page(request: Request, account_id: int):
+        return render_account(request, account_id)
+
+    # ---- 上传：选择 Photos 下的目录，核对清单后上传到这个账号的 iCloud ----
+
+    def check_upload_dir(rel_dir: str) -> None:
+        # 只接受列表里的目录，防止用 .. 等路径读到上传来源以外的文件
+        if rel_dir not in candidate_dirs(cfg.upload_root, cfg.backup_root):
+            raise HTTPException(400, "不能从这个目录上传")
+
+    @router.get("/accounts/{account_id}/upload", response_class=HTMLResponse)
+    def upload_review(request: Request, account_id: int, dir: str):
+        check_upload_dir(dir)
+        plan = plan_upload(db, cfg.upload_root, cfg.backup_root, account_id, dir)
+        return render_account(
+            request, account_id, dialog="dialogs/upload_review.html", upload_dir=dir, plan=plan,
+            items=plan.todo[:PREVIEW_ROWS], preview_rows=PREVIEW_ROWS,
+        )
+
+    @router.post("/accounts/{account_id}/upload")
+    def upload_submit(
+        request: Request,
+        account_id: int,
+        dir: Annotated[str, Form()],
+        expected: Annotated[int, Form()],
+        confirm: Annotated[str, Form()] = "",
+    ):
+        check_upload_dir(dir)
+        review = f"/accounts/{account_id}/upload?{urlencode({'dir': dir})}"
+        if confirm != "yes":
+            return back(review, err="请勾选确认框")
+        with db.connect() as conn:
+            account = get_account(conn, account_id)
+        if account["auth_state"] != "ok":
+            return back(f"/accounts/{account_id}", err="这个账号需要重新登录")
+        plan = plan_upload(db, cfg.upload_root, cfg.backup_root, account_id, dir)
+        if len(plan.todo) != expected:
+            return back(review, err="目录中的文件已经变化，请重新核对后再确认")
+        if not plan.todo:
+            return back(review, err="没有要上传的文件")
+        sub = jobs.submit_upload(account_id, account["name"], dir)
+        detail = f"{account['name']}：上传 {dir} 中的 {len(plan.todo)} 个文件"
+        record_submission(request, sub, "上传照片", detail, account_id)
+        return back(
+            f"/accounts/{account_id}",
+            msg=submitted(sub, f"已开始上传 {len(plan.todo)} 个文件，进度见底部状态栏"),
         )
 
     @router.post("/accounts/{account_id}/login")

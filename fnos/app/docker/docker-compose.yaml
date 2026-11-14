@@ -13,12 +13,15 @@ services:
       VAULT_BASE_PATH: /app/icloud-photo-vault
       VAULT_REQUIRE_ADMIN: "1"
       VAULT_BACKUP_ROOT: /data/backup
+      VAULT_UPLOAD_ROOT: /data/photos
       VAULT_ARCHIVE_ROOT: /data/vault/归档包
       VAULT_STAGING_DIR: /data/vault/.staging
       VAULT_STATE_DIR: /data/private/state
     volumes:
       - "${TRIM_APPDEST}:/app/target:rw"
       - "/vol2/1000/Photos/iCloud:/data/backup:rw"
+      # 上传到 iCloud 的来源，只读；其中的 iCloud 子目录就是备份目录，界面上不能选
+      - "/vol2/1000/Photos:/data/photos:ro"
       # 归档包和暂存目录在同一个挂载点下，打包好的分卷改名就能移过去，不用再复制一遍
       - "/vol3/1000/iCloud照片归档:/data/vault:rw"
       # 数据库、会话和归档密码在固态盘上

@@ -11,6 +11,8 @@ from zoneinfo import ZoneInfo
 class Config:
     backup_root: Path
     archive_root: Path
+    # 上传到 iCloud 的来源目录，只读；备份目录在它下面时不能选作上传来源
+    upload_root: Path
     state_dir: Path
     staging_dir: Path
     timezone: ZoneInfo
@@ -47,6 +49,7 @@ class Config:
         return cls(
             backup_root=Path(env.get("VAULT_BACKUP_ROOT", data / "backup")),
             archive_root=Path(env.get("VAULT_ARCHIVE_ROOT", data / "archive")),
+            upload_root=Path(env.get("VAULT_UPLOAD_ROOT", data / "photos")),
             state_dir=state_dir,
             staging_dir=Path(env.get("VAULT_STAGING_DIR", state_dir / "staging")),
             timezone=ZoneInfo(env.get("VAULT_TIMEZONE", "Asia/Shanghai")),

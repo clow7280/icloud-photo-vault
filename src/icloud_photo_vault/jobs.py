@@ -20,6 +20,7 @@ from .config import Config
 from .db import Database, utcnow
 from .deletion import auto_delete_plan, execute_deletion
 from .source import Backend, LoginRequired, PhotoSource
+from .upload import MAX_CONSECUTIVE_FAILURES, plan_upload, upload_files
 
 log = logging.getLogger(__name__)
 
@@ -232,6 +233,15 @@ class Jobs:
             heavy=False,
         )
 
+    def submit_upload(self, account_id: int, account_name: str, rel_dir: str) -> Submission:
+        """上传占用网络和 Apple 的请求额度，按重任务排队。执行时重新列出目录，晚一点执行也不会重复上传。"""
+        return self.submit(
+            f"上传到 {account_name}",
+            lambda task: self.upload(task, account_id, rel_dir),
+            key=f"upload:{account_id}:{rel_dir}",
+            accounts=frozenset({account_id}),
+        )
+
     def submit_rename(self, account_id: int, new_name: str, fn: Callable[[Task], str]) -> Submission:
         """改名要马上看到结果，不排队：有任务用到这个账号时直接拒绝。"""
         return self.submit(
@@ -342,6 +352,33 @@ class Jobs:
         )
         lines = [f"{account['name']}：人工确认删除 {r.deleted} 张，跳过 {r.skipped} 张，失败 {len(r.errors)} 张"]
         lines += r.errors[:5]
+        return "\n".join(lines)
+
+    def upload(self, progress: Task, account_id: int, rel_dir: str) -> str:
+        account = self._accounts(account_id)[0]
+        source = self._open(account)
+        if source is None:
+            return f"{account['name']}：需要重新登录，没有上传任何文件"
+        progress("列出要上传的文件")
+        plan = plan_upload(self.db, self.cfg.upload_root, self.cfg.backup_root, account_id, rel_dir)
+        r = upload_files(
+            self.db, self.cfg.upload_root, self.cfg.timezone, account_id, source, plan.todo, progress
+        )
+        line = f"{rel_dir} 上传到 {account['name']}：新上传 {r.uploaded} 个，iCloud 中已有 {r.duplicate} 个"
+        if plan.done:
+            line += f"，之前已上传 {plan.done} 个"
+        if r.rejected:
+            line += f"，被拒收 {r.rejected} 个"
+        if r.failed:
+            line += f"，失败 {r.failed} 个，下次上传这个目录时重试"
+        lines = [line]
+        if r.stopped_with:
+            lines.append(f"连续 {MAX_CONSECUTIVE_FAILURES} 个文件上传失败，已停止，还有 {r.stopped_with} 个没有上传")
+        lines += [f"  {e}" for e in r.errors[:ERRORS_IN_SUMMARY]]
+        if len(r.errors) > ERRORS_IN_SUMMARY:
+            lines.append(f"  另外 {len(r.errors) - ERRORS_IN_SUMMARY} 个见服务日志")
+        if r.failed and not (r.uploaded or r.duplicate or r.rejected):
+            raise RuntimeError("\n".join(lines))
         return "\n".join(lines)
 
 

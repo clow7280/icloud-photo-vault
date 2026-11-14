@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
+from zoneinfo import ZoneInfo
 
 # 一张照片可能包含的文件：原图、RAW+JPEG 中的另一份、编辑版、Live Photo 视频
 REMOTE_ROLES = ("original", "alternative", "adjusted", "live")
@@ -23,6 +24,18 @@ class SourceError(Exception):
 
 class LoginRequired(SourceError):
     pass
+
+
+class UploadRejected(SourceError):
+    """iCloud 拒收这个文件，例如格式不支持。原样再传一次也不会成功。"""
+
+
+@dataclass(frozen=True)
+class Uploaded:
+    """上传结果。duplicate 表示 iCloud 中已有相同的照片，没有重复添加。"""
+
+    record_name: str | None
+    duplicate: bool
 
 
 @dataclass(frozen=True)
@@ -64,6 +77,10 @@ class PhotoSource(Protocol):
 
     def delete(self, record_name: str, change_tag: str | None) -> None: ...
 
+    def upload(self, path: Path, timezone: ZoneInfo) -> Uploaded:
+        """把 NAS 上的一个文件上传到 iCloud 照片。timezone 是没有拍摄时间的文件按修改时间入库时用的时区。"""
+        ...
+
 
 class Backend(Protocol):
     """负责登录和打开照片来源。"""
@@ -101,6 +118,9 @@ class FakeLibrary:
     fail_delete: set[str] = field(default_factory=set)
     # 测试用：这些文件的下载会在中途断开，值是还要断开的次数
     flaky: dict[tuple[str, str], int] = field(default_factory=dict)
+    # 测试用：上传这些文件名时，前者被 iCloud 拒收，后者遇到可以重试的错误
+    reject_upload: set[str] = field(default_factory=set)
+    fail_upload: set[str] = field(default_factory=set)
 
     @classmethod
     def generate(
@@ -187,6 +207,33 @@ class FakeLibrary:
             raise SourceError(f"模拟删除失败：{record_name}")
         self.deleted.add(record_name)
         self._save()
+
+    def upload(self, path: Path, timezone: ZoneInfo) -> Uploaded:
+        """上传的照片只保存在内存里，服务重启后消失。和 iCloud 一样，内容相同的照片不重复添加。"""
+        if path.name in self.reject_upload:
+            raise UploadRejected(f"模拟 iCloud 拒收：{path.name}")
+        if path.name in self.fail_upload:
+            raise SourceError(f"模拟网络中断：{path.name}", retryable=True)
+        data = path.read_bytes()
+        checksum = hashlib.sha1(data).hexdigest()
+        for asset in self.assets:
+            if asset.versions["original"].checksum == checksum and asset.record_name not in self.deleted:
+                return Uploaded(asset.record_name, duplicate=True)
+        asset_id = f"upload-{checksum[:16]}"
+        ext = path.suffix.lstrip(".").upper()
+        self.contents[(asset_id, "original")] = data
+        self.assets.append(
+            RemoteAsset(
+                asset_id=asset_id,
+                record_name=f"rec-{asset_id}",
+                change_tag="t1",
+                filename=path.name,
+                item_type="movie" if ext in ("MOV", "MP4") else "image",
+                taken_at=datetime.fromtimestamp(path.stat().st_mtime, timezone),
+                versions={"original": RemoteVersion(f"fake://{asset_id}/original", len(data), checksum, ext)},
+            )
+        )
+        return Uploaded(f"rec-{asset_id}", duplicate=False)
 
 
 class FakeBackend:

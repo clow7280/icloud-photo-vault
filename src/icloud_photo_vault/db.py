@@ -101,6 +101,20 @@ CREATE TABLE IF NOT EXISTS events (
     detail TEXT NOT NULL
 );
 
+-- 上传到 iCloud 的文件，rel_path 相对上传来源目录；mtime 取整到秒
+-- result: uploaded 新上传；duplicate iCloud 中已有相同的照片；rejected iCloud 拒收
+CREATE TABLE IF NOT EXISTS uploads (
+    account_id INTEGER NOT NULL REFERENCES accounts(id),
+    rel_path TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    result TEXT NOT NULL,
+    record_name TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, rel_path)
+);
+
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
