@@ -395,6 +395,17 @@ def test_manual_delete_runs_beside_other_account_sync(client):
         assert jobs.wait(30)
 
 
+def test_stats_recomputed_in_background_after_job(client):
+    # 任务结束会作废统计，之后要在后台重新算好，第一次打开页面不用当场等
+    account_id = add_and_login(client)
+    stats = client.app_state.stats
+    for _ in range(500):
+        if account_id in stats._entries:
+            break
+        threading.Event().wait(0.01)
+    assert account_id in stats._entries
+
+
 def test_cleanup_page_does_not_offer_undated_photos(client):
     add_and_login(client)
     stats = client.app_state.stats

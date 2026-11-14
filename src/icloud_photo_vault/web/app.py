@@ -122,15 +122,26 @@ def create_app(cfg: Config, backend: Backend | None = None, start_scheduler: boo
     db = Database(cfg.db_path)
     backend = backend or default_backend(cfg)
     stats = StatsCache(db.connect)
-    jobs = Jobs(db, cfg, backend, on_finish=stats.invalidate)
+
+    def warm_stats() -> None:
+        """在后台把所有账号的统计算好，打开页面时不用当场等统计查询。"""
+        with db.connect() as conn:
+            stats.warm([a["id"] for a in all_accounts(conn)], cutoff_iso(datetime.now(UTC)))
+
+    def after_job() -> None:
+        # 任务改了照片记录，旧统计作废。定时任务多在没人看页面时结束，
+        # 马上在后台重算，之后第一次打开窗口才不会白屏等统计
+        stats.invalidate()
+        warm_stats()
+
+    jobs = Jobs(db, cfg, backend, on_finish=after_job)
     scheduler = Scheduler(jobs)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if start_scheduler:
             # 和定时任务一起启动：先在后台把统计算好，第一次打开页面不用等
-            with db.connect() as conn:
-                stats.warm([a["id"] for a in all_accounts(conn)], cutoff_iso(datetime.now(UTC)))
+            warm_stats()
             scheduler.start()
         yield
         scheduler.stop()
