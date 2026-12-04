@@ -4,12 +4,13 @@
 <div class="page-head">
   <div>
     <h1>{{ account.name }}</h1>
-    <p class="subtitle">{{ account.apple_id }} · iCloud 共 {{ library.total }} 张，照片 {{ library.photos }}、视频 {{ library.videos }}{% if library.missing %} · 未同步 {{ library.missing }} 张{% endif %} · 上次同步 {{ account.last_sync_at | local }}</p>
+    <p class="subtitle">{{ account.apple_id }} · iCloud 共 {{ library.total }} 张，照片 {{ library.photos }}、视频 {{ library.videos }}{% if library.missing %} · 未同步 {{ library.missing }} 张{% endif %} · 上次同步 {{ account.last_sync_at | local }} · 上次全量同步 {{ account.full_sync_at | local }}</p>
     {% if account.storage_total %}<p class="subtitle">iCloud 空间已用 {{ account.storage_used | bytes }}，共 {{ account.storage_total | bytes }}，占 {{ account.storage_used | percent(account.storage_total) }}{% if account.storage_photos is not none %}，其中照片 {{ account.storage_photos | bytes }}{% endif %} · 查询于 {{ account.storage_at | local }}</p>{% endif %}
   </div>
   <div class="actions">
     {% if account.auth_state == "ok" %}
-    <form method="post" action="{{ base }}/jobs/sync/{{ account.id }}" data-busy="正在提交…"><button type="submit" class="primary">立即同步</button></form>
+    <form method="post" action="{{ base }}/jobs/sync/{{ account.id }}" data-busy="正在提交…"><input type="hidden" name="mode" value="full"><button type="submit" title="列出全部照片，发现在 iCloud 中删除、重新编辑和新加入的老照片">全量同步</button></form>
+    <form method="post" action="{{ base }}/jobs/sync/{{ account.id }}" data-busy="正在提交…"><button type="submit" class="primary" title="只检查最近拍摄的照片">立即同步</button></form>
     {% endif %}
   </div>
 </div>

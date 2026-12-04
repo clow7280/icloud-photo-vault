@@ -438,6 +438,26 @@ def test_next_run_waits_for_current_cycle(client):
     assert "下次自动运行 即将开始" in client.get("/statusbar").text
 
 
+def test_manual_sync_is_incremental_and_full_sync_has_its_own_button(client):
+    account_id = add_and_login(client)
+    jobs = client.app_state.jobs
+    # 第一次同步没有分界线，按全量同步执行
+    assert "全量同步" in jobs.history[0].summary
+    page = client.get(f"/accounts/{account_id}").text
+    assert 'name="mode" value="full"' in page and "上次全量同步" in page
+
+    assert "已开始同步" in client.post(f"/jobs/sync/{account_id}").text
+    jobs.wait(30)
+    assert jobs.history[0].name == "同步 alice"
+    assert "增量同步" in jobs.history[0].summary
+
+    assert "已开始全量同步" in client.post(f"/jobs/sync/{account_id}", data={"mode": "full"}).text
+    jobs.wait(30)
+    assert jobs.history[0].name == "全量同步 alice"
+    assert "全量同步，检查 40 张" in jobs.history[0].summary
+    assert "全量同步 alice" in events(client)
+
+
 def test_storage_shown_on_overview_and_account_page(client):
     account_id = add_and_login(client)
     assert "iCloud 照片占用" in client.get("/").text

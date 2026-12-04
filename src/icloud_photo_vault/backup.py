@@ -7,7 +7,7 @@ import sqlite3
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -23,10 +23,13 @@ MAX_ERRORS_KEPT = 50
 RETRY_DELAYS = (5, 30)
 # 每批照片共用一个数据库连接和事务
 BATCH_SIZE = 100
+# 增量同步往回多查的时间，接住晚几天才传到 iCloud 的照片
+INCREMENTAL_OVERLAP = timedelta(days=30)
 
 
 @dataclass
 class SyncResult:
+    full: bool = True
     listed: int = 0
     new_assets: int = 0
     downloaded: int = 0
@@ -35,12 +38,53 @@ class SyncResult:
     # 没有备份成功的照片数量；errors 只保留前面一部分说明
     failed: int = 0
     errors: list[str] = field(default_factory=list)
+    # 没有备份成功的照片中最早的拍摄日期，下次增量同步要从它往前查
+    oldest_failed: datetime | None = None
 
-    def add_error(self, message: str) -> None:
+    def add_error(self, message: str, taken_at: datetime | None = None) -> None:
         log.warning(message)
         self.failed += 1
         if len(self.errors) < MAX_ERRORS_KEPT:
             self.errors.append(message)
+        if taken_at is not None and (self.oldest_failed is None or taken_at < self.oldest_failed):
+            self.oldest_failed = taken_at
+
+
+def incremental_from(started: datetime, result: SyncResult) -> datetime:
+    """下次增量同步的分界线。没有拍摄日期的失败照片不影响分界线，留到全量同步重试。"""
+    since = started - INCREMENTAL_OVERLAP
+    # 失败的照片不再往前多查，一直失败时分界线才不会越退越早
+    return since if result.oldest_failed is None else min(since, result.oldest_failed)
+
+
+def _until(assets: Iterator[RemoteAsset], cutoff: datetime) -> Iterator[RemoteAsset]:
+    """照片按拍摄日期从新到旧排列，遇到早于分界线的照片就停止。
+
+    遇到第一张早于分界线的照片时，先看下一张有拍摄日期的照片确认顺序，再停止。
+    发现顺序不对时不再提前停止，把剩下的照片都列完，以免漏掉新照片。
+    """
+    newest_first = True
+    previous: datetime | None = None
+    held: RemoteAsset | None = None
+    for asset in assets:
+        taken = asset.taken_at
+        if taken is not None and previous is not None and taken > previous and newest_first:
+            newest_first = False
+            log.warning("iCloud 返回的照片不是按拍摄日期从新到旧排列，这次增量同步检查全部照片")
+            if held is not None:
+                yield held
+                held = None
+        if taken is not None:
+            previous = taken
+        if held is not None:
+            if taken is not None:
+                return
+            # 确认顺序期间遇到的照片没有拍摄日期，留到全量同步
+            continue
+        if newest_first and held is None and taken is not None and taken < cutoff:
+            held = asset
+            continue
+        yield asset
 
 
 def month_key(taken_at: datetime | None, tz: ZoneInfo) -> str:
@@ -301,9 +345,17 @@ def sync_account(
     account: sqlite3.Row,
     source: PhotoSource,
     progress: Progress = no_progress,
+    full: bool = True,
 ) -> SyncResult:
-    """列出账号的全部照片，下载缺少的文件，并标记在 iCloud 中已经不存在的照片。"""
-    result = SyncResult()
+    """下载缺少的文件。
+
+    全量同步列出账号的全部照片，并标记在 iCloud 中已经不存在的照片；
+    增量同步只检查分界线以后拍摄的照片，账号还没有分界线时按全量同步执行。
+    """
+    cutoff = None
+    if not full and account["incremental_from"]:
+        cutoff = datetime.fromisoformat(account["incremental_from"])
+    result = SyncResult(full=cutoff is None)
     account_id = account["id"]
     account_dir = backup_root / account["name"]
     account_dir.mkdir(parents=True, exist_ok=True)
@@ -332,12 +384,18 @@ def sync_account(
                     "WHERE id = ?",
                     (usage.total, usage.used, usage.photos, now, account_id),
                 )
-    total = count.total if count is not None else None
+    # 增量同步事先不知道要检查多少张，没有分母
+    total = count.total if count is not None and cutoff is None else None
     if total is not None:
         progress(f"已检查 0 / {total} 张", 0, total, note=f"iCloud 共 {count.total} 张，其中视频 {count.videos} 个")
+    if cutoff is not None:
+        since = cutoff.astimezone(tz).date().isoformat()
+        progress("已检查 0 张", note=f"增量同步，检查 {since} 以后拍摄的照片")
     # 每次开关连接都要刷盘，逐张开关在 NAS 的机械盘上很慢，所以一批照片共用一个连接和事务。
     # 先取出一批再打开连接，列举照片的网络请求不占着写锁
     assets = iter(source.iter_assets())
+    if cutoff is not None:
+        assets = _until(assets, cutoff)
     while True:
         batch, list_error = _take(assets, BATCH_SIZE)
         with db.connect() as conn:
@@ -350,7 +408,7 @@ def sync_account(
                 try:
                     files, size = backup_asset(conn, account_id, account_dir, source, asset, month)
                 except (SourceError, OSError, sqlite3.Error) as e:
-                    result.add_error(f"{asset.filename}：{e}")
+                    result.add_error(f"{asset.filename}：{e}", asset.taken_at)
                     continue
                 result.downloaded += files
                 result.downloaded_bytes += size
@@ -364,15 +422,22 @@ def sync_account(
         if len(batch) < BATCH_SIZE:
             break
 
-    # 只有完整列完照片库之后，才能判断哪些照片已经不在 iCloud 里
     seen.update(getattr(source, "unreadable", ()))
     with db.connect() as conn:
-        rows = conn.execute(
-            "SELECT asset_id FROM assets WHERE account_id = ? AND state = 'in_icloud'", (account_id,)
-        ).fetchall()
-        gone = [(account_id, r["asset_id"]) for r in rows if r["asset_id"] not in seen]
-        conn.executemany("UPDATE assets SET state = 'gone' WHERE account_id = ? AND asset_id = ?", gone)
-        result.gone = len(gone)
+        # 只有完整列完照片库之后，才能判断哪些照片已经不在 iCloud 里
+        if result.full:
+            rows = conn.execute(
+                "SELECT asset_id FROM assets WHERE account_id = ? AND state = 'in_icloud'", (account_id,)
+            ).fetchall()
+            gone = [(account_id, r["asset_id"]) for r in rows if r["asset_id"] not in seen]
+            conn.executemany("UPDATE assets SET state = 'gone' WHERE account_id = ? AND asset_id = ?", gone)
+            result.gone = len(gone)
+            conn.execute("UPDATE accounts SET full_sync_at = ? WHERE id = ?", (now, account_id))
+        since = incremental_from(datetime.fromisoformat(now), result)
+        conn.execute(
+            "UPDATE accounts SET incremental_from = ? WHERE id = ?",
+            (since.isoformat(timespec="seconds"), account_id),
+        )
         error = None
         if result.failed:
             more = "等" if result.failed > 3 else ""

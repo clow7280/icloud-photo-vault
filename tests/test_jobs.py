@@ -1,4 +1,5 @@
 import threading
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -136,3 +137,10 @@ def test_failed_task_is_recorded_and_queue_continues(jobs):
     good, bad = jobs.history
     assert (bad.state, bad.ok) == ("failed", False) and "division by zero" in bad.summary
     assert (good.state, good.summary) == ("done", "fine")
+
+
+def test_full_sync_due_after_thirty_days():
+    now = datetime(2026, 11, 20, tzinfo=UTC)
+    assert Jobs.full_sync_due({"full_sync_at": None}, now)
+    assert not Jobs.full_sync_due({"full_sync_at": (now - timedelta(days=29)).isoformat()}, now)
+    assert Jobs.full_sync_due({"full_sync_at": (now - timedelta(days=30)).isoformat()}, now)

@@ -206,7 +206,9 @@ class FakeLibrary:
         return StorageUsage(50 << 30, photos + (3 << 30), photos)
 
     def iter_assets(self) -> Iterator[RemoteAsset]:
-        for asset in self.assets:
+        """和 iCloud 一样按拍摄日期从新到旧列出，没有拍摄日期的排在最后。"""
+        ordered = sorted(self.assets, key=lambda a: a.taken_at or datetime.min.replace(tzinfo=UTC), reverse=True)
+        for asset in ordered:
             if asset.record_name not in self.deleted:
                 yield asset
 

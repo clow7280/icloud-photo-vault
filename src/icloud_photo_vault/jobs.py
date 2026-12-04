@@ -25,6 +25,8 @@ from .upload import MAX_CONSECUTIVE_FAILURES, plan_upload, upload_files
 log = logging.getLogger(__name__)
 
 HISTORY_SIZE = 20
+# 定时运行时，账号距离上次全量同步满这么久就改做全量同步
+FULL_SYNC_INTERVAL = timedelta(days=30)
 # 任务结果里列出的失败照片数量
 ERRORS_IN_SUMMARY = 10
 
@@ -211,11 +213,12 @@ class Jobs:
     def submit_cycle(self, name: str = "完整运行") -> Submission:
         return self.submit(name, self.cycle, key="cycle")
 
-    def submit_sync(self, account_id: int, account_name: str) -> Submission:
+    def submit_sync(self, account_id: int, account_name: str, full: bool = False) -> Submission:
+        kind = "全量同步" if full else "同步"
         return self.submit(
-            f"同步 {account_name}",
-            lambda task: "\n".join(self.sync(task, account_id)[0]),
-            key=f"sync:{account_id}",
+            f"{kind} {account_name}",
+            lambda task: "\n".join(self.sync(task, account_id, full)[0]),
+            key=f"{'full-sync' if full else 'sync'}:{account_id}",
             accounts=frozenset({account_id}),
         )
 
@@ -268,7 +271,15 @@ class Jobs:
                 )
             return None
 
-    def sync(self, task: Task, account_id: int | None = None) -> tuple[list[str], dict[int, PhotoSource]]:
+    @staticmethod
+    def full_sync_due(account, now: datetime) -> bool:
+        last = account["full_sync_at"]
+        return not last or now - datetime.fromisoformat(last) >= FULL_SYNC_INTERVAL
+
+    def sync(
+        self, task: Task, account_id: int | None = None, full: bool | None = None
+    ) -> tuple[list[str], dict[int, PhotoSource]]:
+        """full 为 None 时按账号决定：距离上次全量同步满 FULL_SYNC_INTERVAL 做全量同步，否则做增量同步。"""
         lines: list[str] = []
         sources: dict[int, PhotoSource] = {}
         accounts = self._accounts(account_id)
@@ -279,8 +290,11 @@ class Jobs:
                 lines.append(f"{account['name']}：需要重新登录，已跳过")
                 continue
             task("查询 iCloud 照片数量")
+            account_full = self.full_sync_due(account, datetime.now(UTC)) if full is None else full
             try:
-                r = sync_account(self.db, self.cfg.backup_root, self.cfg.timezone, account, source, task)
+                r = sync_account(
+                    self.db, self.cfg.backup_root, self.cfg.timezone, account, source, task, account_full
+                )
             except Exception as e:
                 log.error("同步 %s 中断：%s", account["name"], traceback.format_exc())
                 with self.db.connect() as conn:
@@ -289,9 +303,11 @@ class Jobs:
                 continue
             sources[account["id"]] = source
             line = (
-                f"{account['name']}：检查 {r.listed} 张，新增 {r.new_assets} 张，"
-                f"下载 {r.downloaded} 个文件，{r.gone} 张已不在 iCloud"
+                f"{account['name']}：{'全量' if r.full else '增量'}同步，检查 {r.listed} 张，"
+                f"新增 {r.new_assets} 张，下载 {r.downloaded} 个文件"
             )
+            if r.full:
+                line += f"，{r.gone} 张已不在 iCloud"
             if r.failed:
                 line += f"，{r.failed} 张没有备份成功，下次同步会自动重试"
             lines.append(line)

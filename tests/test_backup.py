@@ -1,7 +1,7 @@
 import hashlib
 import sqlite3
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from conftest import make_asset
@@ -252,9 +252,86 @@ def test_download_does_not_hold_write_lock(db, cfg, account, library):
     assert db.get_setting("last_cycle_at") == "a2"
 
 
+# ---- 增量同步 ----
+
+
+def incremental(db, cfg, library):
+    with db.connect() as conn:
+        account = conn.execute("SELECT * FROM accounts WHERE name = 'alice'").fetchone()
+    return sync_account(db, cfg.backup_root, cfg.timezone, account, library, full=False)
+
+
 def account_row(db):
     with db.connect() as conn:
         return conn.execute("SELECT * FROM accounts WHERE name = 'alice'").fetchone()
+
+
+def set_incremental_from(db, value: datetime) -> None:
+    with db.connect() as conn:
+        conn.execute("UPDATE accounts SET incremental_from = ?", (value.isoformat(),))
+
+
+def test_incremental_without_mark_runs_full(db, cfg, account, library):
+    make_asset(library, "a1", "IMG_0001.HEIC", datetime(2020, 1, 1, tzinfo=UTC))
+
+    result = incremental(db, cfg, library)
+
+    assert result.full and result.listed == 1
+    row = account_row(db)
+    started = datetime.fromisoformat(row["full_sync_at"])
+    assert datetime.fromisoformat(row["incremental_from"]) == started - timedelta(days=30)
+
+
+def test_incremental_stops_at_mark_and_keeps_gone_unmarked(db, cfg, account, library):
+    old = make_asset(library, "old", "IMG_0001.HEIC", datetime(2020, 1, 1, tzinfo=UTC))
+    sync(db, cfg, account, library)
+    full_at = account_row(db)["full_sync_at"]
+    library.deleted.add(old.record_name)
+    make_asset(library, "new", "IMG_0002.HEIC", datetime(2026, 10, 1, tzinfo=UTC))
+    make_asset(library, "late", "IMG_0003.HEIC", datetime(2019, 6, 1, tzinfo=UTC))
+    make_asset(library, "undated", "IMG_0004.HEIC", None)
+    set_incremental_from(db, datetime(2026, 1, 1, tzinfo=UTC))
+
+    result = incremental(db, cfg, library)
+
+    assert not result.full
+    assert (result.listed, result.new_assets, result.gone) == (1, 1, 0)
+    assert files_of(db, "new") and not files_of(db, "late")
+    with db.connect() as conn:
+        assert conn.execute("SELECT state FROM assets WHERE asset_id = 'old'").fetchone()["state"] == "in_icloud"
+    assert account_row(db)["full_sync_at"] == full_at
+
+    result = sync(db, cfg, account_row(db), library)
+
+    assert result.full and result.gone == 1
+    assert files_of(db, "late") and files_of(db, "undated")
+
+
+def test_failed_photo_holds_back_mark(db, cfg, account, library):
+    taken = datetime(2026, 3, 1, tzinfo=UTC)
+    asset = make_asset(library, "bad", "IMG_0001.HEIC", taken)
+    asset.versions["original"] = replace(asset.versions["original"], size=99)
+    set_incremental_from(db, datetime(2026, 1, 1, tzinfo=UTC))
+
+    result = incremental(db, cfg, library)
+
+    assert result.failed == 1
+    assert datetime.fromisoformat(account_row(db)["incremental_from"]) == taken
+    # 一直失败时分界线保持不动，下次仍然会检查到它
+    assert incremental(db, cfg, library).listed == 1
+    assert datetime.fromisoformat(account_row(db)["incremental_from"]) == taken
+
+
+def test_incremental_lists_everything_when_order_is_not_newest_first(db, cfg, account, library, monkeypatch):
+    make_asset(library, "old", "IMG_0001.HEIC", datetime(2020, 1, 1, tzinfo=UTC))
+    make_asset(library, "new", "IMG_0002.HEIC", datetime(2026, 10, 1, tzinfo=UTC))
+    monkeypatch.setattr(library, "iter_assets", lambda: iter(list(library.assets)))
+    set_incremental_from(db, datetime(2026, 1, 1, tzinfo=UTC))
+
+    result = incremental(db, cfg, library)
+
+    assert result.listed == 2
+    assert files_of(db, "old") and files_of(db, "new")
 
 
 def test_sync_records_storage_and_survives_storage_failure(db, cfg, account, library, monkeypatch):

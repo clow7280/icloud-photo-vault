@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS accounts (
     icloud_total INTEGER,
     icloud_videos INTEGER,
     counted_at TEXT,
+    full_sync_at TEXT,
+    incremental_from TEXT,
     storage_total INTEGER,
     storage_used INTEGER,
     storage_photos INTEGER,
@@ -126,9 +128,12 @@ CREATE TABLE IF NOT EXISTS settings (
 """
 
 # icloud_total、icloud_videos：每次同步开始时从 iCloud 查到的数量
+# full_sync_at：上次完成全量同步的开始时间
+# incremental_from：增量同步的分界线，只检查这个时间以后拍摄的照片；为空时增量同步按全量同步执行
 # storage_*：每次同步开始时查到的 iCloud 存储空间，storage_photos 是其中照片的占用
 ADDED_ACCOUNT_COLUMNS = {
     "icloud_total": "INTEGER", "icloud_videos": "INTEGER", "counted_at": "TEXT",
+    "full_sync_at": "TEXT", "incremental_from": "TEXT",
     "storage_total": "INTEGER", "storage_used": "INTEGER", "storage_photos": "INTEGER", "storage_at": "TEXT",
 }
 

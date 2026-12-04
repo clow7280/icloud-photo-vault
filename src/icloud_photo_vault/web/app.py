@@ -589,12 +589,14 @@ def create_app(cfg: Config, backend: Backend | None = None, start_scheduler: boo
         return back("/", msg=submitted(sub, "已开始：同步、归档、自动清理"))
 
     @router.post("/jobs/sync/{account_id}")
-    def run_sync(request: Request, account_id: int):
+    def run_sync(request: Request, account_id: int, mode: Annotated[str, Form()] = "incremental"):
         with db.connect() as conn:
             account = get_account(conn, account_id)
-        sub = jobs.submit_sync(account_id, account["name"])
-        record_submission(request, sub, "启动任务", f"同步 {account['name']}", account_id)
-        return back(f"/accounts/{account_id}", msg=submitted(sub, "已开始同步"))
+        full = mode == "full"
+        kind = "全量同步" if full else "同步"
+        sub = jobs.submit_sync(account_id, account["name"], full)
+        record_submission(request, sub, "启动任务", f"{kind} {account['name']}", account_id)
+        return back(f"/accounts/{account_id}", msg=submitted(sub, f"已开始{kind}"))
 
     @router.post("/jobs/archive")
     def run_archive_job(request: Request):
