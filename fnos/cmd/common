@@ -10,6 +10,8 @@ RUN_GID=1001
 
 # 与 app/docker/docker-compose.yaml 中挂载的宿主机目录保持一致
 BACKUP_DIR="/vol2/1000/Photos/iCloud"
+# 上传到 iCloud 的来源，容器只读挂载
+UPLOAD_DIR="/vol2/1000/Default Photos"
 # 归档包和暂存目录在 vol3 上同一个目录里，容器只挂这一个目录，打包好的分卷改名就能移进归档包目录。
 # 百度网盘只同步“归档包”这个子目录
 VAULT_ROOT="/vol3/1000/iCloud照片归档"
@@ -51,6 +53,7 @@ stop_container() {
 # 容器挂载这些目录，必须在应用中心启动容器之前准备好，否则 Docker 会以 root 身份自动创建
 prepare_dirs() {
     [ -d "/vol2/1000/Photos" ] || fail "找不到 /vol2/1000/Photos，请确认照片目录存在"
+    [ -d "$UPLOAD_DIR" ] || fail "找不到 $UPLOAD_DIR，请确认上传来源目录存在"
     [ -d "/vol3/1000" ] || fail "找不到 /vol3/1000，请确认 vol3 存储空间存在"
     [ -d "/vol1/1000" ] || fail "找不到 /vol1/1000，请确认 vol1 存储空间存在"
     ensure_dir "$BACKUP_DIR" 755

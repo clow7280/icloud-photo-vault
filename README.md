@@ -1,7 +1,7 @@
 # icloud-photo-vault
 
 本项目把多个 iCloud 账号的照片备份到 fnOS NAS，定期打包成加密归档，由百度网盘同步作为第二份副本，并从 iCloud 删除已经备份的照片，以释放 iCloud 空间。
-它也可以把 NAS 上 Photos 目录中的照片上传到指定账号的 iCloud。
+它也可以把 NAS 上 Default Photos 目录中的照片上传到指定账号的 iCloud。
 iCloud 访问使用 [icloudpd](https://github.com/icloud-photos-downloader/icloud_photos_downloader) 自带的 `pyicloud_ipd` 库。
 
 需求和设计见 [设计方案](docs/design.md)。

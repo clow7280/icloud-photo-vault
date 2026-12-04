@@ -455,7 +455,7 @@ def create_app(cfg: Config, backend: Backend | None = None, start_scheduler: boo
     def account_page(request: Request, account_id: int):
         return render_account(request, account_id)
 
-    # ---- 上传：选择 Photos 下的目录，核对清单后上传到这个账号的 iCloud ----
+    # ---- 上传：选择 Default Photos 下的目录，核对清单后上传到这个账号的 iCloud ----
 
     def check_upload_dir(rel_dir: str) -> None:
         # 只接受列表里的目录，防止用 .. 等路径读到上传来源以外的文件

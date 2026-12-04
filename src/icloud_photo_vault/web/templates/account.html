@@ -64,7 +64,7 @@
   <summary><span class="muted small">上传到 iCloud</span></summary>
   {% if upload_dirs %}
   <form method="get" action="{{ base }}/accounts/{{ account.id }}/upload" class="form-row" data-busy="正在列出文件…">
-    <label class="field grow"><span>Photos 下的目录，连同子目录一起上传</span>
+    <label class="field grow"><span>Default Photos 下的目录，连同子目录一起上传</span>
       <select name="dir" required>
         {% for d in upload_dirs %}<option value="{{ d }}">{{ d }}</option>{% endfor %}
       </select>
@@ -72,7 +72,7 @@
     <button type="submit">核对清单</button>
   </form>
   {% else %}
-  <p class="note">Photos 目录中没有可以上传的子目录。</p>
+  <p class="note">Default Photos 目录中没有可以上传的子目录。</p>
   {% endif %}
 </details>
 {% endif %}

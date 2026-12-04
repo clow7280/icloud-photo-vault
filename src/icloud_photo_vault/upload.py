@@ -1,4 +1,4 @@
-"""把 NAS 上 Photos 目录中的照片上传到 iCloud。"""
+"""把 NAS 上 Default Photos 目录中的照片上传到 iCloud。"""
 
 import logging
 import os

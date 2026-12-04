@@ -9,7 +9,7 @@
     </div>
     <div class="modal-body">
       {% if error %}<div class="alert bad">{{ error }}</div>{% endif %}
-      <p class="lead">Photos/{{ upload_dir }} 上传到 {{ account.name }}（{{ account.apple_id }}）</p>
+      <p class="lead">Default Photos/{{ upload_dir }} 上传到 {{ account.name }}（{{ account.apple_id }}）</p>
       <div class="stats compact">
         <div><div class="label">将上传</div><div class="value">{{ plan.todo | length }}</div><div class="sub">{{ plan.todo_bytes | bytes }}</div></div>
         <div><div class="label">之前已上传</div><div class="value">{{ plan.done }}</div></div>
