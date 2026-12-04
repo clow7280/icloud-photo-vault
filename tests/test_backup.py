@@ -7,6 +7,7 @@ import pytest
 from conftest import make_asset
 
 from icloud_photo_vault.backup import sync_account
+from icloud_photo_vault.source import SourceError
 
 
 def sync(db, cfg, account, library):
@@ -249,3 +250,26 @@ def test_download_does_not_hold_write_lock(db, cfg, account, library):
 
     assert (result.failed, result.downloaded) == (0, 2)
     assert db.get_setting("last_cycle_at") == "a2"
+
+
+def account_row(db):
+    with db.connect() as conn:
+        return conn.execute("SELECT * FROM accounts WHERE name = 'alice'").fetchone()
+
+
+def test_sync_records_storage_and_survives_storage_failure(db, cfg, account, library, monkeypatch):
+    make_asset(library, "a1", "IMG_0001.HEIC", datetime(2023, 5, 12, tzinfo=UTC))
+    sync(db, cfg, account, library)
+    row = account_row(db)
+    assert (row["storage_total"], row["storage_used"], row["storage_photos"]) == (
+        50 << 30, (3 << 30) + 5000, 5000,
+    )
+
+    def fail():
+        raise SourceError("模拟查询失败")
+
+    monkeypatch.setattr(library, "storage", fail)
+    make_asset(library, "a2", "IMG_0002.HEIC", datetime(2023, 5, 13, tzinfo=UTC))
+    assert sync(db, cfg, account_row(db), library).downloaded == 1
+    # 查询失败时保留上次的结果
+    assert account_row(db)["storage_used"] == (3 << 30) + 5000

@@ -278,3 +278,45 @@ def test_download_errors_are_explained(error, message, retryable):
     with pytest.raises(SourceError) as info:
         download(*results, lookup=lookup_of(make_photo()))
     assert (str(info.value), info.value.retryable) == (message, retryable)
+
+
+class StorageService:
+    SETUP_ENDPOINT = "https://setup.icloud.com.cn/setup/ws/1"
+    params = {"dsid": "1"}
+
+    def __init__(self, data):
+        self.data = data
+        self.gets = []
+        self.session = self
+
+    def get(self, url, params):
+        self.gets.append((url, params))
+        return FakeResponse(self.data)
+
+
+def storage_source(data):
+    source = ICloudSource.__new__(ICloudSource)
+    source.service = StorageService(data)
+    return source
+
+
+def test_storage_reads_usage_and_photos():
+    source = storage_source({
+        "storageUsageInfo": {"totalStorageInBytes": 200_000_000_000, "usedStorageInBytes": 150_000_000_000},
+        "storageUsageByMedia": [
+            {"mediaKey": "photos", "usageInBytes": 120_000_000_000},
+            {"mediaKey": "backup", "usageInBytes": 20_000_000_000},
+        ],
+    })
+
+    usage = source.storage()
+
+    assert (usage.total, usage.used, usage.photos) == (200_000_000_000, 150_000_000_000, 120_000_000_000)
+    assert source.service.gets == [("https://setup.icloud.com.cn/setup/ws/1/storageUsageInfo", {"dsid": "1"})]
+
+
+def test_storage_without_photos_entry_and_bad_response():
+    usage = storage_source({"storageUsageInfo": {"totalStorageInBytes": 5, "usedStorageInBytes": 1}}).storage()
+    assert usage.photos is None
+    with pytest.raises(SourceError, match="存储空间"):
+        storage_source({"error": "x"}).storage()

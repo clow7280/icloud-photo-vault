@@ -66,8 +66,19 @@ class LibraryCount:
     videos: int
 
 
+@dataclass(frozen=True)
+class StorageUsage:
+    """账号的 iCloud 存储空间。加入家庭共享时 total 是整个家庭方案的容量；photos 为 None 表示 iCloud 没有单独列出照片的占用。"""
+
+    total: int
+    used: int
+    photos: int | None
+
+
 class PhotoSource(Protocol):
     def count(self) -> LibraryCount: ...
+
+    def storage(self) -> StorageUsage: ...
 
     def iter_assets(self) -> Iterator[RemoteAsset]: ...
 
@@ -186,6 +197,13 @@ class FakeLibrary:
     def count(self) -> LibraryCount:
         live = [a for a in self.assets if a.record_name not in self.deleted]
         return LibraryCount(len(live), sum(1 for a in live if a.item_type == "movie"))
+
+    def storage(self) -> StorageUsage:
+        """模拟一个 50 GB 的账号，照片以外还有 3 GB 其他数据。"""
+        photos = sum(
+            v.size for a in self.assets if a.record_name not in self.deleted for v in a.versions.values()
+        )
+        return StorageUsage(50 << 30, photos + (3 << 30), photos)
 
     def iter_assets(self) -> Iterator[RemoteAsset]:
         for asset in self.assets:

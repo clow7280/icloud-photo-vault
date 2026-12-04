@@ -5,6 +5,7 @@
   <div>
     <h1>{{ account.name }}</h1>
     <p class="subtitle">{{ account.apple_id }} · iCloud 共 {{ library.total }} 张，照片 {{ library.photos }}、视频 {{ library.videos }}{% if library.missing %} · 未同步 {{ library.missing }} 张{% endif %} · 上次同步 {{ account.last_sync_at | local }}</p>
+    {% if account.storage_total %}<p class="subtitle">iCloud 空间已用 {{ account.storage_used | bytes }}，共 {{ account.storage_total | bytes }}，占 {{ account.storage_used | percent(account.storage_total) }}{% if account.storage_photos is not none %}，其中照片 {{ account.storage_photos | bytes }}{% endif %} · 查询于 {{ account.storage_at | local }}</p>{% endif %}
   </div>
   <div class="actions">
     {% if account.auth_state == "ok" %}

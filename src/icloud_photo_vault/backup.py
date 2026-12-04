@@ -309,19 +309,31 @@ def sync_account(
     account_dir.mkdir(parents=True, exist_ok=True)
     seen: set[str] = set()
     now = utcnow()
-    # 先查总数，进度才有分母；查不到时照常同步
+    # 先查总数，进度才有分母；查不到时照常同步。存储空间顺便一起查，查到的结果用一个连接写入
+    count = usage = None
     try:
         count = source.count()
     except SourceError as e:
         log.warning("%s 查询照片数量失败：%s", account["name"], e)
-        total = None
-    else:
+    try:
+        usage = source.storage()
+    except SourceError as e:
+        log.warning("%s 查询 iCloud 存储空间失败：%s", account["name"], e)
+    if count is not None or usage is not None:
         with db.connect() as conn:
-            conn.execute(
-                "UPDATE accounts SET icloud_total = ?, icloud_videos = ?, counted_at = ? WHERE id = ?",
-                (count.total, count.videos, now, account_id),
-            )
-        total = count.total
+            if count is not None:
+                conn.execute(
+                    "UPDATE accounts SET icloud_total = ?, icloud_videos = ?, counted_at = ? WHERE id = ?",
+                    (count.total, count.videos, now, account_id),
+                )
+            if usage is not None:
+                conn.execute(
+                    "UPDATE accounts SET storage_total = ?, storage_used = ?, storage_photos = ?, storage_at = ? "
+                    "WHERE id = ?",
+                    (usage.total, usage.used, usage.photos, now, account_id),
+                )
+    total = count.total if count is not None else None
+    if total is not None:
         progress(f"已检查 0 / {total} 张", 0, total, note=f"iCloud 共 {count.total} 张，其中视频 {count.videos} 个")
     # 每次开关连接都要刷盘，逐张开关在 NAS 的机械盘上很慢，所以一批照片共用一个连接和事务。
     # 先取出一批再打开连接，列举照片的网络请求不占着写锁

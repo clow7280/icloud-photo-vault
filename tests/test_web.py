@@ -436,3 +436,11 @@ def test_next_run_waits_for_current_cycle(client):
         release.set()
         assert jobs.wait(10)
     assert "下次自动运行 即将开始" in client.get("/statusbar").text
+
+
+def test_storage_shown_on_overview_and_account_page(client):
+    account_id = add_and_login(client)
+    assert "iCloud 照片占用" in client.get("/").text
+    assert re.search(r"iCloud [\d.]+ [KMG]?B / 50\.0 GB", client.get("/").text)
+    page = client.get(f"/accounts/{account_id}").text
+    assert "iCloud 空间已用" in page and "其中照片" in page

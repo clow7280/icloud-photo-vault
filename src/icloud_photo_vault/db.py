@@ -18,7 +18,11 @@ CREATE TABLE IF NOT EXISTS accounts (
     created_at TEXT NOT NULL,
     icloud_total INTEGER,
     icloud_videos INTEGER,
-    counted_at TEXT
+    counted_at TEXT,
+    storage_total INTEGER,
+    storage_used INTEGER,
+    storage_photos INTEGER,
+    storage_at TEXT
 );
 
 -- state: in_icloud 仍在 iCloud；deleted 已由本工具删除；gone 在 iCloud 中被用户自己删除
@@ -122,7 +126,11 @@ CREATE TABLE IF NOT EXISTS settings (
 """
 
 # icloud_total、icloud_videos：每次同步开始时从 iCloud 查到的数量
-ADDED_ACCOUNT_COLUMNS = {"icloud_total": "INTEGER", "icloud_videos": "INTEGER", "counted_at": "TEXT"}
+# storage_*：每次同步开始时查到的 iCloud 存储空间，storage_photos 是其中照片的占用
+ADDED_ACCOUNT_COLUMNS = {
+    "icloud_total": "INTEGER", "icloud_videos": "INTEGER", "counted_at": "TEXT",
+    "storage_total": "INTEGER", "storage_used": "INTEGER", "storage_photos": "INTEGER", "storage_at": "TEXT",
+}
 
 # auto_delete_mode: off 关闭；report 只生成报告；on 自动删除
 DEFAULT_SETTINGS = {

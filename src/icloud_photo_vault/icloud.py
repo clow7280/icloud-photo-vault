@@ -33,6 +33,7 @@ from .source import (
     RemoteAsset,
     RemoteVersion,
     SourceError,
+    StorageUsage,
     Uploaded,
     UploadRejected,
 )
@@ -164,6 +165,22 @@ class ICloudSource:
         except (PyiCloudException, RequestException, KeyError, ValueError) as e:
             raise SourceError(f"查询照片数量失败：{e}") from e
         return LibraryCount(total, videos)
+
+    def storage(self) -> StorageUsage:
+        """查询账号的 iCloud 存储空间，与 iCloud 网页版的“账户设置”用的是同一个接口。"""
+        url = f"{self.service.SETUP_ENDPOINT}/storageUsageInfo"
+        try:
+            data = self.service.session.get(url, params=self.service.params).json()
+            info = data["storageUsageInfo"]
+            media = {m.get("mediaKey"): m.get("usageInBytes") for m in data.get("storageUsageByMedia") or []}
+            photos = media.get("photos")
+            return StorageUsage(
+                int(info["totalStorageInBytes"]),
+                int(info["usedStorageInBytes"]),
+                int(photos) if photos is not None else None,
+            )
+        except (PyiCloudException, RequestException, KeyError, TypeError, ValueError) as e:
+            raise SourceError(f"查询 iCloud 存储空间失败：{e}") from e
 
     def _refresh_url(self, asset: RemoteAsset, role: str) -> None:
         """重新查询这张照片，换上新的下载链接。"""
