@@ -13,6 +13,8 @@
     {%- if status.more %}<span class="sb-sep">·</span><a class="sb-more" href="{{ base }}/log?view=tasks">{{ status.more }}</a>{% endif %}
     {%- elif status.last and not status.last.ok %}
     <span class="dot bad"></span><a href="{{ base }}/log?view=tasks" class="bad" title="{{ status.last.summary }}">{{ status.last.name }}失败</a><span class="muted">{{ status.last.finished_at }}</span>
+    {%- elif status.last and status.last.state == "warning" %}
+    <span class="dot warn"></span><a href="{{ base }}/log?view=tasks" class="warn" title="{{ status.last.summary }}">{{ status.last.name }}有问题</a><span class="muted">{{ status.last.finished_at }}</span>
     {%- else %}
     <span class="dot ok"></span><span>空闲</span>
     {%- if status.last %}<span class="sb-sep">·</span><span class="muted">上次任务：{{ status.last.name }} · {{ status.last.finished_at }} 完成</span>{% endif %}

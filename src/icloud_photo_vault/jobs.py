@@ -33,6 +33,10 @@ CYCLE_RETRY = timedelta(hours=1)
 ERRORS_IN_SUMMARY = 10
 
 
+class TaskWarning(Exception):
+    """任务做完了，但有需要用户留意的问题，例如有文件被拒收。消息就是任务结果。"""
+
+
 def next_cycle_at(db: Database) -> datetime | None:
     """下一轮定时运行的时间，None 表示马上运行。上一轮失败时隔 CYCLE_RETRY 再试。"""
     last = db.get_setting("last_cycle_at")
@@ -59,7 +63,7 @@ class Task:
     accounts: frozenset[int] | None
     heavy: bool
     queued_at: str
-    # queued 排队中，running 运行中，done 完成，failed 失败，cancelled 已取消
+    # queued 排队中，running 运行中，done 完成，warning 完成但有问题，failed 失败，cancelled 已取消
     state: str = "queued"
     started_at: str | None = None
     finished_at: str | None = None
@@ -167,6 +171,9 @@ class Jobs:
         try:
             task.summary = task.fn(task)
             task.state = "done"
+        except TaskWarning as e:
+            task.summary = str(e)
+            task.state = "warning"
         except Exception as e:
             log.error("任务 %s 失败：%s", task.name, traceback.format_exc())
             task.summary = f"失败：{e}"
@@ -413,6 +420,11 @@ class Jobs:
         line = f"{rel_dir} 上传到 {account['name']}：新上传 {r.uploaded} 个，iCloud 中已有 {r.duplicate} 个"
         if plan.done:
             line += f"，之前已上传 {plan.done} 个"
+        if plan.rejected_before:
+            line += f"，之前被拒收 {plan.rejected_before} 个"
+        if plan.skipped:
+            kinds = "、".join(f"{k} {n} 个" for k, n in sorted(plan.skipped.items()))
+            line += f"，格式不支持跳过 {plan.unsupported_total} 个（{kinds}）"
         if r.rejected:
             line += f"，被拒收 {r.rejected} 个"
         if r.failed:
@@ -423,9 +435,13 @@ class Jobs:
         lines += [f"  {e}" for e in r.errors[:ERRORS_IN_SUMMARY]]
         if len(r.errors) > ERRORS_IN_SUMMARY:
             lines.append(f"  另外 {len(r.errors) - ERRORS_IN_SUMMARY} 个见服务日志")
-        if r.failed and not (r.uploaded or r.duplicate or r.rejected):
-            raise RuntimeError("\n".join(lines))
-        return "\n".join(lines)
+        summary = "\n".join(lines)
+        # 一个都没进 iCloud 算失败；部分文件被拒收或失败时标出来，不当作正常完成
+        if (r.failed or r.rejected) and not (r.uploaded or r.duplicate):
+            raise RuntimeError(summary)
+        if r.failed or r.rejected or r.stopped_with:
+            raise TaskWarning(summary)
+        return summary
 
 
 class Scheduler:

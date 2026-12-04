@@ -14,6 +14,14 @@ log = logging.getLogger(__name__)
 
 # iCloud 照片能接收的常见格式。pyicloud 只确认网页接口支持 JPEG，其他格式被拒收时按拒收登记
 UPLOAD_EXTENSIONS = frozenset({"jpg", "jpeg", "heic", "heif", "png", "mov", "mp4"})
+# 扩展名对应的、按文件头识别出来可以上传的实际格式。照片扩展名之间可以互换，照片和视频不能互换
+_IMAGE_KINDS = frozenset({"JPEG", "PNG", "HEIF"})
+ACCEPTED_KINDS = {ext: _IMAGE_KINDS for ext in ("jpg", "jpeg", "heic", "heif", "png")} | {
+    ext: frozenset({"视频"}) for ext in ("mov", "mp4")
+}
+_HEIF_BRANDS = {b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1"}
+# 老的 QuickTime 文件不一定以 ftyp 开头，第一个盒子也可能是这些
+_QUICKTIME_ATOMS = {b"moov", b"mdat", b"wide", b"free", b"skip", b"pnot"}
 # 连续这么多个文件上传失败时停止，避免会话过期或网络断开时逐个文件空转；被拒收不算失败
 MAX_CONSECUTIVE_FAILURES = 5
 # 可以选作上传来源的目录只列到第几层
@@ -53,6 +61,38 @@ def candidate_dirs(upload_root: Path, backup_root: Path) -> list[str]:
     return found
 
 
+def sniff(path: Path) -> str:
+    """按文件头判断文件的实际格式，返回给用户看的格式名。
+
+    扩展名可能被改过，例如佳能 CR3 原片改成 .jpg 后，iCloud 会以无法转码为由拒收。
+    """
+    with path.open("rb") as fh:
+        head = fh.read(16)
+    if head.startswith(b"\xff\xd8\xff"):
+        return "JPEG"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "PNG"
+    box = head[4:8]
+    if box == b"ftyp":
+        brand = head[8:12]
+        if brand in _HEIF_BRANDS:
+            return "HEIF"
+        if brand == b"crx ":
+            return "Canon CR3"
+        if brand in (b"avif", b"avis"):
+            return "AVIF"
+        return "视频"
+    if box in _QUICKTIME_ATOMS:
+        return "视频"
+    if head.startswith(b"FUJIFILMCCD-RAW"):
+        return "Fujifilm RAF"
+    if head[:4] in (b"II*\x00", b"MM\x00*"):
+        return "Canon CR2" if head[8:10] == b"CR" else "TIFF 或 RAW"
+    if head[:4] in (b"IIRO", b"IIU\x00"):
+        return "RAW"
+    return "无法识别的格式"
+
+
 @dataclass(frozen=True)
 class LocalFile:
     rel_path: str
@@ -63,10 +103,23 @@ class LocalFile:
 @dataclass
 class UploadPlan:
     todo: list[LocalFile]
-    # 已经登记过、没有变化的文件数
+    # 已经上传过或 iCloud 中已有、没有变化的文件数
     done: int
     # 按扩展名统计的不支持的文件数
     unsupported: dict[str, int]
+    # 扩展名支持、实际格式不支持的文件数，键是“扩展名（实际是 格式）”
+    mismatched: dict[str, int] = field(default_factory=dict)
+    # 之前被 iCloud 拒收、没有变化的文件数，不再上传
+    rejected_before: int = 0
+
+    @property
+    def skipped(self) -> dict[str, int]:
+        """跳过的文件按原因合计，给界面和任务结果用。"""
+        return self.unsupported | self.mismatched
+
+    @property
+    def unsupported_total(self) -> int:
+        return sum(self.skipped.values())
 
     @property
     def todo_bytes(self) -> int:
@@ -74,15 +127,19 @@ class UploadPlan:
 
 
 def plan_upload(db: Database, upload_root: Path, backup_root: Path, account_id: int, rel_dir: str) -> UploadPlan:
-    """递归列出目录中要上传的文件。调用方负责确认 rel_dir 是 candidate_dirs 中的目录。"""
+    """递归列出目录中要上传的文件。调用方负责确认 rel_dir 是 candidate_dirs 中的目录。
+
+    已经上传过的文件不再读文件头，NAS 的机械盘上逐个打开文件很慢。
+    """
     with db.connect() as conn:
         known = {
-            r["rel_path"]: (r["size"], r["mtime"])
-            for r in conn.execute("SELECT rel_path, size, mtime FROM uploads WHERE account_id = ?", (account_id,))
+            r["rel_path"]: (r["size"], r["mtime"], r["result"])
+            for r in conn.execute(
+                "SELECT rel_path, size, mtime, result FROM uploads WHERE account_id = ?", (account_id,)
+            )
         }
-    todo: list[LocalFile] = []
-    done = 0
-    unsupported: dict[str, int] = {}
+    plan = UploadPlan([], 0, {})
+    unsupported = plan.unsupported
     for dirpath, dirnames, filenames in os.walk(upload_root / rel_dir):
         current = Path(dirpath)
         dirnames[:] = sorted(d for d in dirnames if _visible(d) and not _same_dir(current / d, backup_root))
@@ -97,14 +154,23 @@ def plan_upload(db: Database, upload_root: Path, backup_root: Path, account_id: 
             path = current / name
             try:
                 st = path.stat()
+                item = LocalFile(path.relative_to(upload_root).as_posix(), st.st_size, int(st.st_mtime))
+                size, mtime, result = known.get(item.rel_path, (None, None, None))
+                unchanged = (size, mtime) == (item.size, item.mtime)
+                if unchanged and result in ("uploaded", "duplicate"):
+                    plan.done += 1
+                    continue
+                kind = sniff(path)
             except OSError:
                 continue
-            item = LocalFile(path.relative_to(upload_root).as_posix(), st.st_size, int(st.st_mtime))
-            if known.get(item.rel_path) == (item.size, item.mtime):
-                done += 1
+            if kind not in ACCEPTED_KINDS[ext]:
+                key = f"{ext}（实际是 {kind}）"
+                plan.mismatched[key] = plan.mismatched.get(key, 0) + 1
+            elif unchanged and result == "rejected":
+                plan.rejected_before += 1
             else:
-                todo.append(item)
-    return UploadPlan(todo, done, unsupported)
+                plan.todo.append(item)
+    return plan
 
 
 @dataclass

@@ -18,6 +18,7 @@ from icloud_photo_vault.upload import (
     MAX_CONSECUTIVE_FAILURES,
     candidate_dirs,
     plan_upload,
+    sniff,
     upload_files,
 )
 from icloud_photo_vault.web.app import create_app
@@ -25,9 +26,21 @@ from icloud_photo_vault.web.app import create_app
 TZ = ZoneInfo("Asia/Shanghai")
 
 
-def write(path: Path, data: bytes = b"photo", mtime: int = 1_700_000_000) -> Path:
+# 各种格式的文件头
+JPEG = b"\xff\xd8\xff\xe1"
+PNG = b"\x89PNG\r\n\x1a\n"
+HEIC = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00"
+MOV = b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00"
+MP4 = b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00"
+CR3 = b"\x00\x00\x00\x18ftypcrx \x00\x00\x00\x01"
+HEADERS = {".jpg": JPEG, ".jpeg": JPEG, ".png": PNG, ".heic": HEIC, ".heif": HEIC, ".mov": MOV, ".mp4": MP4}
+
+
+def write(path: Path, data: bytes = b"photo", mtime: int = 1_700_000_000, raw: bool = False) -> Path:
+    """写一个测试文件。raw 为 False 时按扩展名补上对应格式的文件头，内容才像真的照片。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
+    header = b"" if raw else HEADERS.get(path.suffix.lower(), b"")
+    path.write_bytes(header + data)
     os.utime(path, (mtime, mtime))
     return path
 
@@ -79,6 +92,70 @@ def test_plan_lists_supported_files_and_skips_uploaded(cfg, db, account, photos)
     assert [f.rel_path for f in plan.todo] == ["trip/a.JPG"] and plan.done == 2
 
 
+@pytest.mark.parametrize(
+    ("head", "kind"),
+    [
+        (JPEG, "JPEG"),
+        (PNG, "PNG"),
+        (HEIC, "HEIF"),
+        (b"\x00\x00\x00\x1cftypmif1\x00\x00\x00\x00", "HEIF"),
+        (MOV, "视频"),
+        (MP4, "视频"),
+        (b"\x00\x00\x00\x08wide\x00\x00\x00\x00mdat", "视频"),
+        (CR3, "Canon CR3"),
+        (b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00", "AVIF"),
+        (b"II*\x00\x10\x00\x00\x00CR\x02\x00", "Canon CR2"),
+        (b"II*\x00\x08\x00\x00\x00\x00\x00", "TIFF 或 RAW"),
+        (b"FUJIFILMCCD-RAW 0201", "Fujifilm RAF"),
+        (b"photo", "无法识别的格式"),
+        (b"", "无法识别的格式"),
+    ],
+)
+def test_sniff_reads_real_format(tmp_path, head, kind):
+    assert sniff(write(tmp_path / "x.jpg", head, raw=True)) == kind
+
+
+def test_plan_checks_real_format_not_just_extension(cfg, db, account, photos):
+    # 佳能 CR3 原片改成 .jpg，就是 iCloud 以无法转码拒收的那种文件
+    write(photos / "d/IMG_1.jpg", CR3 + b"raw", raw=True)
+    write(photos / "d/IMG_2.jpg", CR3 + b"raw2", raw=True)
+    write(photos / "d/clip.mov", JPEG + b"x", raw=True)
+    write(photos / "d/odd.png", b"????", raw=True)
+    # 照片扩展名之间互换不影响上传
+    write(photos / "d/IMG_3.jpg", HEIC + b"heic", raw=True)
+    write(photos / "d/IMG_4.JPG", b"jpeg")
+    write(photos / "d/IMG_5.CR3", b"raw")
+
+    plan = plan_upload(db, photos, cfg.backup_root, account["id"], "d")
+
+    assert [f.rel_path for f in plan.todo] == ["d/IMG_3.jpg", "d/IMG_4.JPG"]
+    assert plan.unsupported == {"cr3": 1}
+    assert plan.mismatched == {
+        "jpg（实际是 Canon CR3）": 2,
+        "mov（实际是 JPEG）": 1,
+        "png（实际是 无法识别的格式）": 1,
+    }
+    assert plan.unsupported_total == 5
+
+
+def test_plan_does_not_retry_rejected_files(cfg, db, account, photos, library):
+    write(photos / "d/bad.jpg", b"bad")
+    write(photos / "d/good.jpg", b"good")
+    library.reject_upload.add("bad.jpg")
+    upload_files(
+        db, photos, TZ, account["id"], library,
+        plan_upload(db, photos, cfg.backup_root, account["id"], "d").todo, progress,
+    )
+
+    plan = plan_upload(db, photos, cfg.backup_root, account["id"], "d")
+    assert (plan.todo, plan.done, plan.rejected_before) == ([], 1, 1)
+
+    # 文件改过之后再试
+    write(photos / "d/bad.jpg", b"fixed", mtime=1_800_000_000)
+    plan = plan_upload(db, photos, cfg.backup_root, account["id"], "d")
+    assert [f.rel_path for f in plan.todo] == ["d/bad.jpg"] and plan.rejected_before == 0
+
+
 # ---- 上传和登记 ----
 
 
@@ -124,7 +201,7 @@ def test_uploaded_photo_is_backed_up_by_next_sync(cfg, db, account, photos, libr
     r = sync_account(db, cfg.backup_root, TZ, account, library, progress)
 
     assert r.new_assets == 1
-    assert (cfg.backup_root / "alice/2023/11/IMG_1.jpg").read_bytes() == b"jpeg bytes"
+    assert (cfg.backup_root / "alice/2023/11/IMG_1.jpg").read_bytes() == JPEG + b"jpeg bytes"
 
 
 # ---- iCloud 上传协议 ----
@@ -208,7 +285,7 @@ RECEIPT = {"receipt": "r1", "size": 5, "fileChecksum": "c1", "wrappingKey": "w",
 
 
 def test_upload_runs_three_steps(tmp_path):
-    path = write(tmp_path / "IMG_1.jpg", b"jpeg!", mtime=1_700_000_000)
+    path = write(tmp_path / "IMG_1.jpg", b"jpeg!", mtime=1_700_000_000, raw=True)
     source = upload_source(
         Reserve(),
         Response({"singleFile": RECEIPT}),
@@ -348,3 +425,35 @@ def test_upload_rejects_unlisted_dir_and_changed_plan(client, photos):
 
     r = client.post(f"/accounts/{account_id}/upload", data={"dir": "d", "expected": "5", "confirm": "yes"})
     assert "目录中的文件已经变化" in r.text
+
+
+def test_upload_task_with_rejections_is_not_plain_done(client, photos):
+    write(photos / "d/ok.jpg", b"ok")
+    write(photos / "d/bad.jpg", b"bad")
+    write(photos / "d/raw.jpg", CR3 + b"raw", raw=True)
+    account_id = login(client)
+    jobs = client.app_state.jobs
+    library = jobs.backend.library(account_id, "alice@example.com")
+    library.reject_upload.update({"bad.jpg", "bad2.jpg"})
+
+    # 扩展名被改过的 RAW 在核对清单时就列出来，不发给 iCloud
+    review = client.get(f"/accounts/{account_id}/upload", params={"dir": "d"}).text
+    assert "jpg（实际是 Canon CR3） 1" in review and "需要先转成 JPEG 或 HEIC" in review
+    assert 'name="expected" value="2"' in review
+
+    client.post(f"/accounts/{account_id}/upload", data={"dir": "d", "expected": "2", "confirm": "yes"})
+    assert jobs.wait(30)
+    task = jobs.history[0]
+    assert task.state == "warning" and task.ok
+    assert "被拒收 1 个" in task.summary and "格式不支持跳过 1 个（jpg（实际是 Canon CR3） 1 个）" in task.summary
+    assert "上传到 alice有问题" in client.get("/statusbar").text
+    assert "有问题" in client.get("/log?view=tasks").text
+
+    # 之前被拒收的文件不再上传；这次要上传的全部被拒收时算失败
+    write(photos / "d/bad2.jpg", b"bad2")
+    review = client.get(f"/accounts/{account_id}/upload", params={"dir": "d"}).text
+    assert "之前被 iCloud 拒收" in review and 'name="expected" value="1"' in review
+    client.post(f"/accounts/{account_id}/upload", data={"dir": "d", "expected": "1", "confirm": "yes"})
+    assert jobs.wait(30)
+    assert jobs.history[0].state == "failed"
+    assert "上传到 alice失败" in client.get("/statusbar").text

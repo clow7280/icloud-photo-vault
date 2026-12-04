@@ -1,6 +1,6 @@
 {#- 上传核对对话框：列出目录中要上传到这个账号 iCloud 的文件 -#}
 {%- set back_url = base ~ "/accounts/" ~ account.id %}
-{%- set unsupported = plan.unsupported.values() | sum %}
+{%- set unsupported = plan.unsupported_total %}
 <div class="modal-backdrop">
   <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <div class="modal-head">
@@ -13,9 +13,11 @@
       <div class="stats compact">
         <div><div class="label">将上传</div><div class="value">{{ plan.todo | length }}</div><div class="sub">{{ plan.todo_bytes | bytes }}</div></div>
         <div><div class="label">之前已上传</div><div class="value">{{ plan.done }}</div></div>
+        {% if plan.rejected_before %}<div><div class="label">之前被 iCloud 拒收</div><div class="value warn">{{ plan.rejected_before }}</div><div class="sub">文件不变时不再上传</div></div>{% endif %}
         <div><div class="label">格式不支持，跳过</div><div class="value {{ 'warn' if unsupported }}">{{ unsupported }}</div>
-          {% if unsupported %}<div class="sub">{% for ext, n in plan.unsupported | dictsort %}{{ ext }} {{ n }}{{ "，" if not loop.last }}{% endfor %}</div>{% endif %}</div>
+          {% if unsupported %}<div class="sub">{% for ext, n in plan.skipped | dictsort %}{{ ext }} {{ n }}{{ "，" if not loop.last }}{% endfor %}</div>{% endif %}</div>
       </div>
+      {% if plan.mismatched %}<p class="note warn">格式按文件内容判断，不只看扩展名。扩展名被改过的 RAW 等文件 iCloud 不接收，需要先转成 JPEG 或 HEIC。</p>{% endif %}
       <p class="note">iCloud 中已有的照片不会重复添加。上传的照片下一轮同步时会备份回 NAS，也按同样的规则参与自动清理。</p>
       <div class="table-wrap review-list">
       <table>

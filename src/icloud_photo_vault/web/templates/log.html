@@ -33,7 +33,7 @@
     <tbody>
     {% for job in rows %}
     <tr>
-      <td>{{ job.name }} <span class="badge {{ {'running': 'info', 'done': 'ok', 'failed': 'bad'}.get(job.state, '') }}">{{ states[job.state] }}</span></td>
+      <td>{{ job.name }} <span class="badge {{ {'running': 'info', 'done': 'ok', 'warning': 'warn', 'failed': 'bad'}.get(job.state, '') }}">{{ states[job.state] }}</span></td>
       <td>{{ job.started_at | local }}</td>
       <td>{{ job.finished_at | local }}</td>
       <td class="wrap">

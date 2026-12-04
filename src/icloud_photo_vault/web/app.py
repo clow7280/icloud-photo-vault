@@ -31,7 +31,11 @@ STATIC_DIR = Path(__file__).parent / "static"
 NAV = {"index.html": "overview", "cleanup.html": "cleanup", "log.html": "log", "settings.html": "settings"}
 AUTO_MODES = {"off": "关闭", "report": "只生成报告", "on": "自动清理"}
 LOG_VIEWS = {"events": "操作记录", "tasks": "任务", "deletions": "删除记录"}
-TASK_STATES = {"queued": "排队中", "running": "运行中", "done": "完成", "failed": "失败", "cancelled": "已取消"}
+TASK_STATES = {
+    "queued": "排队中", "running": "运行中", "done": "完成", "warning": "有问题", "failed": "失败", "cancelled": "已取消",
+}
+# 任务结束状态在总览和状态栏里的样式
+TASK_TONES = {"done": "ok", "warning": "warn", "failed": "bad"}
 MONTH = re.compile(r"^(\d{4}-\d{2}|unknown)$")
 ACCOUNT_NAME = re.compile(r"^[^/\\.\s][^/\\\s]{0,31}$")
 ACCOUNT_NAME_RULE = "账号名称用作目录名，不能含空格、斜杠，不能以点开头，最长 32 个字符"
@@ -218,7 +222,10 @@ def create_app(cfg: Config, backend: Backend | None = None, start_scheduler: boo
             "finished": jobs.finished_count,
             "last": None
             if last is None
-            else {"name": last.name, "ok": last.ok, "summary": last.summary, "finished_at": local_time(last.finished_at)},
+            else {
+                "name": last.name, "ok": last.ok, "state": last.state, "summary": last.summary,
+                "finished_at": local_time(last.finished_at),
+            },
             "accounts": {"total": len(accounts), "logged_in": len(accounts) - len(need_login), "need_login": need_login},
             "last_cycle": local_time(last_cycle),
             "next_cycle": next_cycle,
@@ -329,8 +336,8 @@ def create_app(cfg: Config, backend: Backend | None = None, start_scheduler: boo
                       "value": f"{AUTO_MODES[mode]} · 保留最近 {db.get_int('auto_delete_years')} 年"})
         last = last_finished(jobs.history)
         if last:
-            items.append({"label": "最近任务", "state": "ok" if last.ok else "bad", "href": "/log?view=tasks",
-                          "value": f"{last.name}{'完成' if last.ok else '失败'} · {local_time(last.finished_at)}"})
+            items.append({"label": "最近任务", "state": TASK_TONES.get(last.state, "info"), "href": "/log?view=tasks",
+                          "value": f"{last.name}{TASK_STATES[last.state]} · {local_time(last.finished_at)}"})
         for label, path in (("备份卷剩余", cfg.backup_root), ("归档卷剩余", cfg.archive_root)):
             usage = disk(path)
             if usage:
