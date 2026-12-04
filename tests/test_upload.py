@@ -201,7 +201,7 @@ def test_uploaded_photo_is_backed_up_by_next_sync(cfg, db, account, photos, libr
     r = sync_account(db, cfg.backup_root, TZ, account, library, progress)
 
     assert r.new_assets == 1
-    assert (cfg.backup_root / "alice/2023/11/IMG_1.jpg").read_bytes() == JPEG + b"jpeg bytes"
+    assert (cfg.backup_root / "alice/2023/11/IMG_1.JPG").read_bytes() == JPEG + b"jpeg bytes"
 
 
 # ---- iCloud 上传协议 ----
