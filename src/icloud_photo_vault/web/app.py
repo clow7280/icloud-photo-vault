@@ -21,7 +21,7 @@ from ..config import Config
 from ..db import Database, utcnow
 from ..backup import month_key
 from ..deletion import auto_delete_plan, cutoff_month, manual_delete_preview, years_before
-from ..jobs import Jobs, Scheduler, Submission, Task
+from ..jobs import Jobs, Scheduler, Submission, Task, next_cycle_at
 from ..source import Backend, FakeBackend, SourceError
 from ..stats import StatsCache, totals, year_stats
 from ..upload import candidate_dirs, plan_upload
@@ -203,10 +203,8 @@ def create_app(cfg: Config, backend: Backend | None = None, start_scheduler: boo
         need_login = [{"id": a["id"], "name": a["name"]} for a in accounts if a["auth_state"] != "ok"]
         last_cycle = db.get_setting("last_cycle_at")
         hours = db.get_int("sync_interval_hours")
-        next_cycle = None
-        if last_cycle:
-            due = datetime.fromisoformat(last_cycle) + timedelta(hours=hours)
-            next_cycle = local_time(due.isoformat()) if due > datetime.now(UTC) else None
+        due = next_cycle_at(db)
+        next_cycle = local_time(due.isoformat()) if due and due > datetime.now(UTC) else None
         # 完整运行正在运行或排队时，下一轮从这一轮结束时算起
         if any(t.key == "cycle" for t in running + queued):
             next_text = f"本轮结束 {hours} 小时后"

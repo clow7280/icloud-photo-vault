@@ -145,6 +145,8 @@ DEFAULT_SETTINGS = {
     "sync_interval_hours": "24",
     "archive_volume_mb": "3900",
     "last_cycle_at": "",
+    # 最近一次完整运行失败的时间，用来推迟重试
+    "cycle_failed_at": "",
 }
 
 

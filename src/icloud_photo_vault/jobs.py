@@ -27,8 +27,23 @@ log = logging.getLogger(__name__)
 HISTORY_SIZE = 20
 # 定时运行时，账号距离上次全量同步满这么久就改做全量同步
 FULL_SYNC_INTERVAL = timedelta(days=30)
+# 完整运行失败后隔这么久再试，不每分钟都去请求 Apple
+CYCLE_RETRY = timedelta(hours=1)
 # 任务结果里列出的失败照片数量
 ERRORS_IN_SUMMARY = 10
+
+
+def next_cycle_at(db: Database) -> datetime | None:
+    """下一轮定时运行的时间，None 表示马上运行。上一轮失败时隔 CYCLE_RETRY 再试。"""
+    last = db.get_setting("last_cycle_at")
+    failed = db.get_setting("cycle_failed_at")
+    last_at = datetime.fromisoformat(last) if last else None
+    failed_at = datetime.fromisoformat(failed) if failed else None
+    due = last_at + timedelta(hours=db.get_int("sync_interval_hours")) if last_at else None
+    if failed_at and (last_at is None or failed_at > last_at):
+        retry = failed_at + CYCLE_RETRY
+        due = retry if due is None else max(due, retry)
+    return due
 
 
 @dataclass(eq=False)
@@ -285,7 +300,18 @@ class Jobs:
         accounts = self._accounts(account_id)
         for index, account in enumerate(accounts, 1):
             task.syncing = {"index": index, "total": len(accounts), "name": account["name"]}
-            source = self._open(account)
+            # 一个账号打不开时只跳过它，其他账号照常同步
+            try:
+                source = self._open(account)
+            except Exception as e:
+                log.error("打开 %s 的 iCloud 失败：%s", account["name"], traceback.format_exc())
+                with self.db.connect() as conn:
+                    conn.execute(
+                        "UPDATE accounts SET last_sync_error = ? WHERE id = ?",
+                        (f"连接 iCloud 失败：{e!r}", account["id"]),
+                    )
+                lines.append(f"{account['name']}：连接 iCloud 失败，已跳过：{e!r}")
+                continue
             if source is None:
                 lines.append(f"{account['name']}：需要重新登录，已跳过")
                 continue
@@ -349,12 +375,16 @@ class Jobs:
         return lines
 
     def cycle(self, progress: Task) -> str:
-        progress.phase = "同步"
-        lines, sources = self.sync(progress)
-        progress.phase = "归档"
-        lines += self.archive(progress)
-        progress.phase = "自动清理"
-        lines += self.auto_delete(progress, sources)
+        try:
+            progress.phase = "同步"
+            lines, sources = self.sync(progress)
+            progress.phase = "归档"
+            lines += self.archive(progress)
+            progress.phase = "自动清理"
+            lines += self.auto_delete(progress, sources)
+        except Exception:
+            self.db.set_setting("cycle_failed_at", utcnow())
+            raise
         self.db.set_setting("last_cycle_at", utcnow())
         return "\n".join(lines)
 
@@ -414,11 +444,8 @@ class Scheduler:
         self._stop.set()
 
     def due(self, now: datetime) -> bool:
-        last = self.jobs.db.get_setting("last_cycle_at")
-        if not last:
-            return True
-        interval = timedelta(hours=self.jobs.db.get_int("sync_interval_hours"))
-        return now - datetime.fromisoformat(last) >= interval
+        at = next_cycle_at(self.jobs.db)
+        return at is None or now >= at
 
     def _loop(self) -> None:
         while not self._stop.wait(self.check_seconds):

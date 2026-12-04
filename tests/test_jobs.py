@@ -3,7 +3,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from icloud_photo_vault.jobs import Jobs
+from icloud_photo_vault.db import utcnow
+from icloud_photo_vault.jobs import CYCLE_RETRY, Jobs, Scheduler, Task, next_cycle_at
 from icloud_photo_vault.source import FakeBackend
 
 
@@ -144,3 +145,66 @@ def test_full_sync_due_after_thirty_days():
     assert Jobs.full_sync_due({"full_sync_at": None}, now)
     assert not Jobs.full_sync_due({"full_sync_at": (now - timedelta(days=29)).isoformat()}, now)
     assert Jobs.full_sync_due({"full_sync_at": (now - timedelta(days=30)).isoformat()}, now)
+
+
+class BrokenBackend(FakeBackend):
+    """打开账号 1 时抛出意料之外的异常，例如 pyicloud_ipd 在会话过期时的 KeyError。"""
+
+    def open_source(self, account_id, domain, apple_id):
+        if account_id == 1:
+            raise KeyError("dsInfo")
+        return super().open_source(account_id, domain, apple_id)
+
+
+def test_sync_skips_account_that_fails_to_open(cfg, db):
+    backend = BrokenBackend(cfg.state_dir, count=3)
+    with db.connect() as conn:
+        for name in ("a", "b"):
+            conn.execute(
+                "INSERT INTO accounts (name, apple_id, domain, auth_state, created_at) VALUES (?, ?, 'cn', 'ok', ?)",
+                (name, f"{name}@example.com", utcnow()),
+            )
+    backend.library(2, "b@example.com").logged_in = True
+    jobs = Jobs(db, cfg, backend)
+
+    lines, sources = jobs.sync(Task(1, "同步", lambda t: "", None, None, True, utcnow()))
+
+    assert lines[0] == "a：连接 iCloud 失败，已跳过：KeyError('dsInfo')"
+    assert lines[1].startswith("b：全量同步，检查 3 张") and list(sources) == [2]
+    with db.connect() as conn:
+        errors = dict(conn.execute("SELECT name, last_sync_error FROM accounts").fetchall())
+    assert errors == {"a": "连接 iCloud 失败：KeyError('dsInfo')", "b": None}
+
+
+def test_failed_cycle_retries_after_an_hour(jobs, db, monkeypatch):
+    now = datetime.now(UTC)
+    db.set_setting("last_cycle_at", (now - timedelta(days=2)).isoformat(timespec="seconds"))
+    scheduler = Scheduler(jobs)
+    assert scheduler.due(now)
+
+    monkeypatch.setattr(jobs, "archive", lambda progress: 1 / 0)
+    jobs.submit_cycle("定时运行")
+    assert jobs.wait(10)
+    assert jobs.history[0].state == "failed"
+
+    failed_at = datetime.fromisoformat(db.get_setting("cycle_failed_at"))
+    assert next_cycle_at(db) == failed_at + CYCLE_RETRY
+    assert not scheduler.due(failed_at + CYCLE_RETRY - timedelta(minutes=1))
+    assert scheduler.due(failed_at + CYCLE_RETRY)
+
+    # 成功一轮之后恢复按间隔运行
+    monkeypatch.undo()
+    jobs.submit_cycle("定时运行")
+    assert jobs.wait(10)
+    last = datetime.fromisoformat(db.get_setting("last_cycle_at"))
+    assert next_cycle_at(db) == last + timedelta(hours=db.get_int("sync_interval_hours"))
+
+
+def test_retry_never_comes_before_the_regular_interval(db):
+    now = datetime(2026, 12, 4, 8, 0, tzinfo=UTC)
+    assert next_cycle_at(db) is None
+    db.set_setting("cycle_failed_at", now.isoformat())
+    assert next_cycle_at(db) == now + CYCLE_RETRY
+    # 上一轮成功后不久，手动运行失败了，下一轮还是按间隔
+    db.set_setting("last_cycle_at", (now - timedelta(minutes=5)).isoformat())
+    assert next_cycle_at(db) == now - timedelta(minutes=5) + timedelta(hours=24)

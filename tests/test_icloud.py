@@ -4,8 +4,9 @@ import json
 import pytest
 from pyicloud_ipd.services.photos import PhotoAsset
 
-from icloud_photo_vault.icloud import ICloudSource, to_remote_asset
-from icloud_photo_vault.source import SourceError
+from icloud_photo_vault import icloud
+from icloud_photo_vault.icloud import ICloudBackend, ICloudSource, to_remote_asset
+from icloud_photo_vault.source import LoginRequired, SourceError
 
 
 def res(size, url, checksum):
@@ -320,3 +321,21 @@ def test_storage_without_photos_entry_and_bad_response():
     assert usage.photos is None
     with pytest.raises(SourceError, match="存储空间"):
         storage_source({"error": "x"}).storage()
+
+
+def test_expired_session_needs_login(tmp_path, monkeypatch):
+    class ExpiredService:
+        """会话过期、又没有密码时，pyicloud_ipd 不报错，账号信息留空。"""
+
+        def __init__(self, *args, **kwargs):
+            self.data = {}
+
+        @property
+        def requires_2fa(self):
+            return self.data["dsInfo"]["hsaVersion"] == 2
+
+        requires_2sa = False
+
+    monkeypatch.setattr(icloud, "PyiCloudService", ExpiredService)
+    with pytest.raises(LoginRequired, match="登录已过期"):
+        ICloudBackend(tmp_path).open_source(1, "cn", "a@example.com")

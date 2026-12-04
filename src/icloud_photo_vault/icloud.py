@@ -391,6 +391,9 @@ class ICloudBackend:
             )
         except PyiCloudException as e:
             raise LoginRequired(f"需要重新登录：{e}") from e
+        # 会话过期后 pyicloud_ipd 要用密码重新登录，这里没有密码，它会不报错直接返回，账号信息是空的
+        if "dsInfo" not in service.data:
+            raise LoginRequired("登录已过期，需要重新登录")
         if service.requires_2fa or service.requires_2sa:
             raise LoginRequired("需要重新做双重认证")
         try:
